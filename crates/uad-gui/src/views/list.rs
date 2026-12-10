@@ -8,7 +8,8 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use uad_core::config::{Config, DeviceSettings, FilterSettings};
 use uad_core::sync::{
-    AdbError, Phone, User, apply_pkg_state_commands, request_builder, supports_multi_user,
+    AdbError, Phone, User, apply_pkg_state_commands, request_builder, supports_disabling,
+    supports_multi_user,
 };
 use uad_core::uad_lists::{
     Opposite, PackageHashMap, PackageState, Removal, UadList, UadListState, load_debloat_lists,
@@ -42,6 +43,10 @@ pub struct PackageInfo {
     /// only ever flips enabled/disabled, while apply-selection honours
     /// `disable_mode`). Unused by the backup-restore path.
     pub wanted_state: PackageState,
+    /// Set when the action had to be changed on the way (e.g. an uninstall the
+    /// device refused was turned into a disable); shown to the user once the
+    /// result is verified.
+    pub note: Option<String>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -186,6 +191,9 @@ pub enum Message {
     OpenChat,
     /// Close the detail panel.
     ClosePanel,
+    /// Review dialog: remove by disabling (`true`) or uninstalling (`false`).
+    /// Same per-device setting as Settings → "Clear and disable packages".
+    ModalDisableMode(bool),
 }
 
 /// Packages named per automatic enrichment batch. Bounded so a fresh device
@@ -288,6 +296,14 @@ impl List {
             Message::OpenChat => self.on_open_chat(),
             Message::ClosePanel => {
                 self.close_panel();
+                Task::none()
+            }
+            Message::ModalDisableMode(on) => {
+                if supports_disabling(selected_device) {
+                    settings.device.disable_mode = on;
+                    Config::load_configuration_file()
+                        .save_device_settings(settings.device.clone(), settings.general.clone());
+                }
                 Task::none()
             }
         }
@@ -1361,11 +1377,45 @@ impl List {
             left: 10.0,
         });
 
+        // Only the rating groups that actually have something selected.
         let recap_view = summaries
             .iter()
+            .filter(|r| r.discard > 0 || r.restore > 0)
             .fold(column![].spacing(6).width(Length::Fill), |col, r| {
                 col.push(recap(settings, r))
             });
+
+        // How enabled packages get removed, decided here instead of only in
+        // Settings. Shown only when something is about to be removed.
+        let removes_something = summaries.iter().any(|r| r.discard > 0);
+        let mode_row: Element<'_, Message, Theme, Renderer> =
+            if removes_something && supports_disabling(device) {
+                container(
+                    row![
+                        text("Remove by:"),
+                        radio(
+                            "Disabling (easiest to undo)",
+                            true,
+                            Some(settings.device.disable_mode),
+                            Message::ModalDisableMode,
+                        )
+                        .size(18),
+                        radio(
+                            "Uninstalling",
+                            false,
+                            Some(settings.device.disable_mode),
+                            Message::ModalDisableMode,
+                        )
+                        .size(18),
+                    ]
+                    .spacing(20)
+                    .align_y(Alignment::Center),
+                )
+                .padding([0, 20])
+                .into()
+            } else {
+                Space::new().into()
+            };
 
         let selected_pkgs_ctn = container(
             container(
@@ -1453,46 +1503,27 @@ impl List {
         .max_height(150)
         .padding([0, 10]);
 
-        container(
-            if device.user_list.iter().filter(|&u| !u.protected).count() > 1
-                && settings.device.multi_user_mode
-            {
-                column![
-                    title_ctn,
-                    users_ctn,
-                    row![explaination_ctn].padding([0, 10]),
-                    container(recap_view).padding(10),
-                    selected_pkgs_ctn,
-                    modal_btn_row,
-                ]
-                .spacing(10)
-                .align_x(Alignment::Center)
-            } else if !settings.device.multi_user_mode {
-                column![
-                    title_ctn,
-                    users_ctn,
-                    container(recap_view).padding(10),
-                    selected_pkgs_ctn,
-                    modal_btn_row,
-                ]
-                .spacing(10)
-                .align_x(Alignment::Center)
-            } else {
-                column![
-                    title_ctn,
-                    container(recap_view).padding(10),
-                    selected_pkgs_ctn,
-                    modal_btn_row,
-                ]
-                .spacing(10)
-                .align_x(Alignment::Center)
-            },
-        )
-        .width(900)
-        .height(Length::Shrink)
-        .max_height(700)
-        .style(style::Container::Background)
-        .into()
+        let multi_user = settings.device.multi_user_mode;
+        let several_users = device.user_list.iter().filter(|&u| !u.protected).count() > 1;
+        let mut body = column![title_ctn].spacing(10).align_x(Alignment::Center);
+        if !multi_user || several_users {
+            body = body.push(users_ctn);
+        }
+        if multi_user && several_users {
+            body = body.push(row![explaination_ctn].padding([0, 10]));
+        }
+        body = body
+            .push(container(recap_view).padding(10))
+            .push(mode_row)
+            .push(selected_pkgs_ctn)
+            .push(modal_btn_row);
+
+        container(body)
+            .width(900)
+            .height(Length::Shrink)
+            .max_height(700)
+            .style(style::Container::Background)
+            .into()
     }
 
     fn filter_package_lists(&mut self) {
@@ -1953,6 +1984,7 @@ impl List {
                 // `disable_mode`.
                 let wanted_state = p.wanted_state;
                 let before_cross_user_states = p.before_cross_user_states.clone();
+                let note = p.note.clone();
                 let device = selected_device.clone();
                 let user_id = device.user_list[i_user].id;
 
@@ -1990,7 +2022,7 @@ impl List {
                                     i_user,
                                     index,
                                     new_state: wanted_state,
-                                    notification: None,
+                                    notification: note,
                                     error_modal,
                                 }
                             }
@@ -2516,6 +2548,7 @@ fn queue_state_change(
                 // Will be filled asynchronously before running the adb action
                 before_cross_user_states: vec![],
                 wanted_state,
+                note: None,
             };
             // Clone data before async block to avoid borrowing issues
             let device_serial = device.adb_id.clone();
@@ -2560,8 +2593,52 @@ fn run_adb_action_with_before_states(
     );
     p_info.before_cross_user_states = before_states;
     // Run the ADB action
-    uad_core::sync::run_adb_shell_action(device_serial, action)?;
-    Ok(p_info)
+    match uad_core::sync::run_adb_shell_action(device_serial, action) {
+        Ok(_) => Ok(p_info),
+        Err(AdbError::Generic(err))
+            if p_info.wanted_state == PackageState::Uninstalled
+                && uad_core::sync::is_uninstall_refused(&err) =>
+        {
+            disable_instead(device_serial, p_info, package_name, target_user_id, phone)
+                .ok_or(AdbError::Generic(err))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Some Android versions (e.g. 17) refuse `pm uninstall --user` on system
+/// apps without root. The user asked for the app to be gone, so disable it
+/// instead and say so, rather than failing with a raw adb error.
+/// Returns `None` when disabling isn't possible either.
+fn disable_instead(
+    device_serial: &str,
+    mut p_info: PackageInfo,
+    package_name: &str,
+    target_user_id: u16,
+    phone: &Phone,
+) -> Option<PackageInfo> {
+    let user = *phone.user_list.iter().find(|u| u.id == target_user_id)?;
+    let pkg = uad_core::sync::CorePackage {
+        name: package_name.to_string(),
+        description: String::new(),
+        removal: Removal::All,
+        state: PackageState::Enabled,
+        list: UadList::Unlisted,
+    };
+    let commands = apply_pkg_state_commands(&pkg, PackageState::Disabled, user, phone);
+    // The first command changes the state; the rest (force-stop, clear) are
+    // best-effort, as in the normal disable flow.
+    let (first, rest) = commands.split_first()?;
+    uad_core::sync::run_adb_shell_action(device_serial, first).ok()?;
+    for cmd in rest {
+        let _ = uad_core::sync::run_adb_shell_action(device_serial, cmd);
+    }
+    info!("{package_name}: uninstall refused by the device, disabled instead");
+    p_info.wanted_state = PackageState::Disabled;
+    p_info.note = Some(format!(
+        "'{package_name}': this phone only lets root uninstall system apps, so it was disabled instead."
+    ));
+    Some(p_info)
 }
 
 fn recap<'a>(settings: &Settings, recap: &SummaryEntry) -> Element<'a, Message, Theme, Renderer> {

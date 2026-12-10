@@ -23,13 +23,10 @@ pub fn nav_menu<'a>(
     apps_view: &AppsView,
     self_update_state: &SelfUpdateState,
 ) -> Element<'a, Message, Theme, Renderer> {
-    let apps_refresh_btn = button_primary(
-        text("\u{E900}")
-            .font(ICONS)
-            .width(22)
-            .align_x(alignment::Horizontal::Center),
-    )
-    .on_press(Message::RefreshButtonPressed);
+    // A text label: the icon-font glyph (U+E900) loses to other installed
+    // fonts with glyphs at that code point (e.g. Nerd Fonts) and rendered as
+    // an unreadable sliver.
+    let apps_refresh_btn = button_primary("Refresh").on_press(Message::RefreshButtonPressed);
 
     let apps_refresh_tooltip = tooltip(
         apps_refresh_btn,

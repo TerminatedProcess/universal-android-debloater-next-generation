@@ -86,8 +86,23 @@ pub fn run_adb_shell_action<S: AsRef<str>>(
     }
 }
 
+/// Whether adb output says the device refused to uninstall a system app for
+/// one user without root (seen on Android 17).
+#[must_use]
+pub fn is_uninstall_refused(error_output: &str) -> bool {
+    error_output.contains("only root can delete system app")
+}
+
 /// Convert common OEM-specific ADB error messages into user-friendly explanations.
 fn make_friendly_error_message(error_output: &str, action: &str) -> String {
+    if is_uninstall_refused(error_output) {
+        return format!(
+            "Cannot uninstall: this Android version only lets root uninstall system apps.\n\
+            Error: {error_output}\n\
+            Tip: Disable the package instead (Settings → \"Clear and disable packages instead of uninstalling them\")."
+        );
+    }
+
     // Common Samsung errors
     if error_output.contains("DELETE_FAILED_USER_RESTRICTED") {
         return format!(
@@ -678,5 +693,30 @@ pub fn attempt_fallback(
         _ => Err(format!(
             "No fallback available for wanted state {wanted_state:?} and actual state {actual_state:?}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_uninstall_refused, make_friendly_error_message};
+
+    const ANDROID_17_REFUSAL: &str =
+        "Failure [only root can delete system app for a particular user]";
+
+    #[test]
+    fn detects_android_17_uninstall_refusal() {
+        assert!(is_uninstall_refused(ANDROID_17_REFUSAL));
+        assert!(!is_uninstall_refused(
+            "Failure [DELETE_FAILED_USER_RESTRICTED]"
+        ));
+        assert!(!is_uninstall_refused("Success"));
+    }
+
+    #[test]
+    fn refusal_message_points_to_disabling() {
+        let msg = make_friendly_error_message(ANDROID_17_REFUSAL, "pm uninstall --user 0 x.y");
+        assert!(msg.contains("only lets root uninstall"));
+        assert!(msg.contains("Disable the package instead"));
+        assert!(msg.contains(ANDROID_17_REFUSAL));
     }
 }

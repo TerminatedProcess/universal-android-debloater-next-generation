@@ -5,7 +5,6 @@ use crate::{
     style,
     views::list::{List as AppsView, PackageInfo},
     widgets::modal::Modal,
-    widgets::navigation_menu::ICONS,
     widgets::package_row::PackageRow,
     widgets::text,
 };
@@ -436,7 +435,9 @@ impl Settings {
         let choose_backup_descr = text("Note: If you have previous backups, you will need to transfer them manually to newly changed backup folder to be able to use Restore functionality")
             .style(style::Text::Commentary);
 
-        let choose_backup_btn = button(text("\u{E930}").font(ICONS))
+        // Text label: the icon-font folder glyph rendered unreadably (see the
+        // refresh button in `navigation_menu`).
+        let choose_backup_btn = button(text("Choose folder"))
             .padding([5, 10])
             .on_press(Message::ChooseBackUpFolder)
             .style(style::Button::Primary);
