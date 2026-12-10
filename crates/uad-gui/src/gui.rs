@@ -5,7 +5,8 @@ use crate::theme::string_to_theme;
 use crate::views::about::{About as AboutView, Message as AboutMessage};
 use crate::views::backup::{Backup as BackupView, Message as BackupMessage};
 use crate::views::list::{
-    List as AppsView, LoadingState as ListLoadingState, Message as AppsMessage,
+    KeyAction as AppsKey, List as AppsView, LoadingState as ListLoadingState,
+    Message as AppsMessage,
 };
 use crate::views::settings::{Message as SettingsMessage, Settings as SettingsView};
 use crate::widgets::navigation_menu::nav_menu;
@@ -118,10 +119,31 @@ impl UadGui {
         reason = "required by iced's Application trait interface"
     )]
     fn subscription(&self) -> Subscription<Message> {
-        if self.selected_device.is_some() {
-            event::listen_with(Self::keyboard_shortcuts_with_device)
-        } else {
-            event::listen_with(Self::keyboard_shortcuts_without_device)
+        match (self.selected_device.is_some(), &self.view) {
+            (true, View::List) => event::listen_with(Self::keyboard_shortcuts_on_apps),
+            (true, _) => event::listen_with(Self::keyboard_shortcuts_with_device),
+            (false, _) => event::listen_with(Self::keyboard_shortcuts_without_device),
+        }
+    }
+
+    /// Apps screen with a device: the global shortcuts plus the list keys.
+    fn keyboard_shortcuts_on_apps(
+        event: iced::Event,
+        status: iced::event::Status,
+        _window: iced::window::Id,
+    ) -> Option<Message> {
+        match event {
+            iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                Some(Message::AppsAction(AppsMessage::ModifiersChanged(m)))
+            }
+            // A Shift released while the window is unfocused is never reported.
+            iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::AppsAction(
+                AppsMessage::ModifiersChanged(keyboard::Modifiers::empty()),
+            )),
+            _ => match apps_key(&event, status) {
+                Some(k) => Some(Message::AppsAction(AppsMessage::Key(k))),
+                None => Self::keyboard_shortcuts(event, true),
+            },
         }
     }
 
@@ -506,5 +528,91 @@ impl UadGui {
                 ..iced::window::Settings::default()
             })
             .run()
+    }
+}
+
+/// Apps-screen list keys. Keys a focused widget already handled (`Captured`)
+/// are left alone, so typing in a text box never moves or selects rows; Up and
+/// Down are not captured by the search box, so they browse results while typing.
+fn apps_key(event: &iced::Event, status: iced::event::Status) -> Option<AppsKey> {
+    use keyboard::key::Named;
+    let iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
+        return None;
+    };
+    if let keyboard::Key::Character("f") = key.as_ref()
+        && modifiers.command()
+        && !modifiers.shift()
+    {
+        return Some(AppsKey::FocusSearch);
+    }
+    if status == iced::event::Status::Captured || modifiers.command() || modifiers.alt() {
+        return None;
+    }
+    match key.as_ref() {
+        keyboard::Key::Named(Named::Escape) => Some(AppsKey::Escape),
+        keyboard::Key::Named(Named::ArrowUp) => Some(AppsKey::Up),
+        keyboard::Key::Named(Named::ArrowDown) => Some(AppsKey::Down),
+        // Shift+Space would otherwise turn into a range selection.
+        keyboard::Key::Named(Named::Space) if !modifiers.shift() => Some(AppsKey::ToggleCurrent),
+        keyboard::Key::Named(Named::Enter) => Some(AppsKey::Review),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod apps_key_tests {
+    use super::{AppsKey, apps_key};
+    use iced::event::Status;
+    use iced::keyboard::{self, Key, Location, Modifiers, key::Named};
+
+    fn press(key: Key, modifiers: Modifiers) -> iced::Event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn captured_keys_are_left_to_the_text_box() {
+        for named in [Named::Enter, Named::Space, Named::Escape, Named::ArrowDown] {
+            let e = press(Key::Named(named), Modifiers::empty());
+            assert!(apps_key(&e, Status::Captured).is_none(), "{named:?}");
+        }
+    }
+
+    #[test]
+    fn free_keys_map_to_actions() {
+        let e = press(Key::Named(Named::Enter), Modifiers::empty());
+        assert!(matches!(
+            apps_key(&e, Status::Ignored),
+            Some(AppsKey::Review)
+        ));
+        let e = press(Key::Named(Named::Space), Modifiers::empty());
+        assert!(matches!(
+            apps_key(&e, Status::Ignored),
+            Some(AppsKey::ToggleCurrent)
+        ));
+    }
+
+    #[test]
+    fn shift_space_does_not_select() {
+        let e = press(Key::Named(Named::Space), Modifiers::SHIFT);
+        assert!(apps_key(&e, Status::Ignored).is_none());
+    }
+
+    #[test]
+    fn ctrl_f_focuses_search_even_from_a_text_box() {
+        let e = press(Key::Character("f".into()), Modifiers::CTRL);
+        assert!(matches!(
+            apps_key(&e, Status::Captured),
+            Some(AppsKey::FocusSearch)
+        ));
     }
 }

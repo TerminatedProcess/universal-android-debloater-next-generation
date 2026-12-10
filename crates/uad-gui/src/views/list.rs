@@ -19,7 +19,9 @@ use uad_core::utils::{
 
 use crate::views::settings::Settings;
 use crate::widgets::modal::Modal;
-use crate::widgets::package_row::{Message as RowMessage, PackageRow};
+use crate::widgets::package_row::{
+    Message as RowMessage, PackageRow, prettify_pkg_id, rating_label, rating_style,
+};
 use crate::widgets::text;
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
@@ -104,6 +106,30 @@ pub struct List {
     chat_input: String,
     /// True while awaiting an AI reply.
     chat_pending: bool,
+    /// Side detail panel is showing `current_package_index`.
+    panel_open: bool,
+    /// Shift is held (tracked from keyboard events) for range selection.
+    shift_held: bool,
+    /// Last row whose checkbox was clicked; the start of a Shift+click range.
+    selection_anchor: Option<usize>,
+}
+
+/// Width of the side detail panel: roughly a 65–75 character measure.
+const PANEL_WIDTH: f32 = 440.0;
+/// Id of the package search box, focused by Ctrl+F.
+const SEARCH_ID: &str = "packages-search";
+/// Id of the package list scrollable, scrolled by the arrow keys.
+const PACKAGES_SCROLL_ID: &str = "packages-scroll";
+
+/// Keyboard actions on the Apps screen, sent by the root keyboard subscription.
+#[derive(Debug, Clone, Copy)]
+pub enum KeyAction {
+    FocusSearch,
+    Up,
+    Down,
+    ToggleCurrent,
+    Review,
+    Escape,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +178,14 @@ pub enum Message {
     ClearFilters,
     /// Results of an enrichment batch: `(row_index, package_name, info)`.
     AiEnriched(Vec<(usize, String, uad_core::ai::AiInfo)>),
+    /// A keyboard shortcut for this screen.
+    Key(KeyAction),
+    /// Keyboard modifiers changed (tracks Shift for range selection).
+    ModifiersChanged(iced::keyboard::Modifiers),
+    /// Open the AI chat about the package in the detail panel.
+    OpenChat,
+    /// Close the detail panel.
+    ClosePanel,
 }
 
 /// Packages named per automatic enrichment batch. Bounded so a fresh device
@@ -203,7 +237,7 @@ impl List {
             Message::ApplyFilters(packages) => self.on_apply_filters(packages),
             Message::DismissFallbackNotifications => self.on_dismiss_fallback_notifications(),
             Message::ToggleAllSelected(selected) => {
-                self.on_toggle_all_selected(selected, settings, selected_device, list_update_state)
+                self.on_toggle_all_selected(selected, settings, selected_device)
             }
             Message::SearchInputChanged(letter) => self.on_search_input_changed(letter),
             Message::ListSelected(list) => self.on_list_selected(list),
@@ -245,6 +279,149 @@ impl List {
             Message::ChatClose => {
                 self.chat_mode = false;
                 Task::none()
+            }
+            Message::Key(action) => self.on_key(action, settings, selected_device),
+            Message::ModifiersChanged(m) => {
+                self.shift_held = m.shift();
+                Task::none()
+            }
+            Message::OpenChat => self.on_open_chat(),
+            Message::ClosePanel => {
+                self.close_panel();
+                Task::none()
+            }
+        }
+    }
+
+    fn close_panel(&mut self) {
+        self.panel_open = false;
+        self.chat_mode = false;
+        let i_user = self.selected_user.unwrap_or_default().index;
+        if let Some(p) = self
+            .phone_packages
+            .get_mut(i_user)
+            .and_then(|pkgs| pkgs.get_mut(self.current_package_index))
+        {
+            p.current = false;
+        }
+    }
+
+    fn on_open_chat(&mut self) -> Task<Message> {
+        if !self.panel_open {
+            return Task::none();
+        }
+        let i_package = self.current_package_index;
+        let new_chat = !self.chat_mode || self.chat_pkg_index != i_package;
+        self.chat_mode = true;
+        self.chat_pkg_index = i_package;
+        if new_chat {
+            self.chat_history.clear();
+            self.chat_input.clear();
+            return self.open_chat();
+        }
+        Task::none()
+    }
+
+    fn on_key(
+        &mut self,
+        action: KeyAction,
+        settings: &Settings,
+        selected_device: &mut Phone,
+    ) -> Task<Message> {
+        let modal_open = self.selection_modal || self.export_modal || self.error_modal.is_some();
+        match action {
+            KeyAction::Escape => {
+                if modal_open {
+                    self.on_modal_hide()
+                } else if self.chat_mode {
+                    self.chat_mode = false;
+                    Task::none()
+                } else {
+                    self.close_panel();
+                    Task::none()
+                }
+            }
+            // The chat box is a text input that doesn't capture arrows or Space,
+            // so plain keys would yank the panel away mid-question.
+            _ if modal_open
+                || self.chat_mode
+                || !matches!(self.loading_state, LoadingState::Ready) =>
+            {
+                Task::none()
+            }
+            KeyAction::FocusSearch => iced::widget::operation::focus(SEARCH_ID),
+            KeyAction::Review => {
+                if self.selected_packages.is_empty() {
+                    Task::none()
+                } else {
+                    self.on_apply_action_on_selection()
+                }
+            }
+            KeyAction::ToggleCurrent => {
+                if !self.panel_open {
+                    return Task::none();
+                }
+                let i_user = self.selected_user.unwrap_or_default().index;
+                let Some(selected) = self
+                    .phone_packages
+                    .get(i_user)
+                    .and_then(|pkgs| pkgs.get(self.current_package_index))
+                    .map(|p| p.selected)
+                else {
+                    return Task::none();
+                };
+                self.set_selected(
+                    self.current_package_index,
+                    !selected,
+                    settings,
+                    selected_device,
+                );
+                Task::none()
+            }
+            KeyAction::Up | KeyAction::Down => {
+                let len = self.filtered_packages.len();
+                if len == 0 {
+                    return Task::none();
+                }
+                let pos = self
+                    .filtered_packages
+                    .iter()
+                    .position(|&i| i == self.current_package_index)
+                    .filter(|_| self.panel_open);
+                let new_pos = match (pos, action) {
+                    (None, KeyAction::Up) => len - 1,
+                    (None, _) => 0,
+                    (Some(p), KeyAction::Up) => p.saturating_sub(1),
+                    (Some(p), _) => (p + 1).min(len - 1),
+                };
+                if pos == Some(new_pos) {
+                    return Task::none();
+                }
+                let i_package = self.filtered_packages[new_pos];
+                let task = self.on_list_row(
+                    i_package,
+                    &RowMessage::PackagePressed,
+                    settings,
+                    selected_device,
+                );
+                // Arrow keys are never a double-click.
+                self.last_package_click = None;
+                #[expect(clippy::cast_precision_loss, reason = "row counts are small")]
+                let y = if len > 1 {
+                    new_pos as f32 / (len - 1) as f32
+                } else {
+                    0.0
+                };
+                Task::batch([
+                    task,
+                    iced::widget::operation::snap_to(
+                        PACKAGES_SCROLL_ID,
+                        iced::widget::scrollable::RelativeOffset {
+                            x: None,
+                            y: Some(y),
+                        },
+                    ),
+                ])
             }
         }
     }
@@ -585,7 +762,10 @@ impl List {
     }
 
     fn control_panel(&self, selected_device: &Phone) -> Element<'_, Message, Theme, Renderer> {
-        let search_packages = text_input("Search packages...", &self.input_value)
+        let search_packages = text_input("Search… (Ctrl+F)", &self.input_value)
+            .id(SEARCH_ID)
+            // Captures Enter, so typing a search never opens the review dialog.
+            .on_submit(Message::Nothing)
             .width(Length::Fill)
             .on_input(Message::SearchInputChanged)
             .padding([5, 10]);
@@ -689,6 +869,136 @@ impl List {
             .into()
     }
 
+    /// Details and one-click actions for the current package.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Flat widget tree; splitting hides the layout"
+    )]
+    fn detail_panel(
+        &self,
+        settings: &Settings,
+        selected_device: &Phone,
+    ) -> Element<'_, Message, Theme, Renderer> {
+        let i_user = self.selected_user.unwrap_or_default().index;
+        let i_package = self.current_package_index;
+        let Some(pkg) = self
+            .phone_packages
+            .get(i_user)
+            .and_then(|pkgs| pkgs.get(i_package))
+        else {
+            return Space::new().into();
+        };
+
+        let display_name = if pkg.friendly_name.is_empty() {
+            prettify_pkg_id(&pkg.name)
+        } else {
+            pkg.friendly_name.clone()
+        };
+        let state_label = match pkg.state {
+            PackageState::Enabled => "Enabled",
+            PackageState::Disabled => "Disabled",
+            PackageState::Uninstalled => "Uninstalled",
+            PackageState::All => "",
+        };
+        let header = row![
+            column![
+                text(display_name).size(20),
+                text(&pkg.name).size(12).style(style::Text::Commentary),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            tooltip(
+                button(text("Close"))
+                    .padding([4, 10])
+                    .style(style::Button::Primary)
+                    .on_press(Message::ClosePanel),
+                "Esc",
+                tooltip::Position::Left,
+            )
+            .style(style::Container::Tooltip)
+            .gap(4),
+        ]
+        .align_y(Alignment::Start);
+
+        let facts = row![
+            text(rating_label(pkg.removal))
+                .size(14)
+                .style(rating_style(pkg.removal)),
+            text("·").style(style::Text::Commentary),
+            text(pkg.list.as_str()).size(14),
+            text("·").style(style::Text::Commentary),
+            text(state_label).size(14),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let unlocked = pkg.is_unlocked(settings);
+        let select_btn = {
+            let label = if pkg.selected { "Unselect" } else { "Select" };
+            let btn = button(text(label)).padding([4, 10]);
+            if unlocked {
+                btn.style(style::Button::Primary).on_press(Message::List(
+                    i_package,
+                    RowMessage::ToggleSelection(!pkg.selected),
+                ))
+            } else {
+                btn
+            }
+        };
+        let mut actions = row![
+            tooltip(select_btn, "Space", tooltip::Position::Bottom)
+                .style(style::Container::Tooltip)
+                .gap(4)
+        ]
+        .spacing(6);
+        if pkg.is_toggleable(settings, selected_device) {
+            let label = if pkg.state == PackageState::Enabled {
+                "Disable now"
+            } else {
+                "Enable now"
+            };
+            actions = actions.push(
+                button(text(label))
+                    .padding([4, 10])
+                    .style(style::Button::Primary)
+                    .on_press(Message::List(i_package, RowMessage::ToggleState)),
+            );
+        }
+        actions = actions.push(
+            button(text("Ask AI"))
+                .padding([4, 10])
+                .style(style::Button::Primary)
+                .on_press(Message::OpenChat),
+        );
+
+        let description_scroll =
+            scrollable(text_editor(&self.description_content).on_action(Message::DescriptionEdit))
+                .height(Length::Fill)
+                .style(style::Scrollable::Description);
+
+        let hint = if unlocked {
+            "↑/↓ move · Space select · Enter review · Esc close"
+        } else {
+            "Unsafe: locked. Allow it in Settings → expert mode."
+        };
+
+        container(
+            column![
+                header,
+                facts,
+                actions,
+                description_scroll,
+                text(hint).size(12).style(style::Text::Commentary),
+            ]
+            .spacing(10),
+        )
+        .padding(10)
+        .height(Length::Fill)
+        .width(PANEL_WIDTH)
+        .style(style::Container::Frame)
+        .into()
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "Complex layout; further refactor later"
@@ -704,17 +1014,19 @@ impl List {
             .fold(column![].spacing(6), |col, &i| {
                 col.push(
                     self.phone_packages[self.selected_user.unwrap_or_default().index][i]
-                        .view(settings, selected_device)
+                        .view(settings, selected_device, self.panel_open)
                         .map(move |msg| Message::List(i, msg)),
                 )
             });
 
         let packages_scrollable = scrollable(packages)
-            .height(Length::FillPortion(6))
+            .id(PACKAGES_SCROLL_ID)
+            .height(Length::Fill)
+            .width(Length::Fill)
             .style(style::Scrollable::Packages);
 
-        // Bottom panel: either the package description (default) or an AI
-        // conversation about the current package (opened by double-clicking a row).
+        // Side panel for the current package: details and actions, or an AI
+        // conversation about it ("Ask AI", or double-click a row).
         let description_panel: Element<'_, Message, Theme, Renderer> = if self.chat_mode {
             let i_user = self.selected_user.unwrap_or_default().index;
             let pkg_name = self
@@ -742,7 +1054,7 @@ impl List {
                 )
                 .style(style::Container::Tooltip)
                 .gap(4),
-                button(text("Close"))
+                button(text("Back"))
                     .padding([2, 8])
                     .on_press(Message::ChatClose),
             ]
@@ -786,23 +1098,22 @@ impl List {
                 .padding([5, 10]);
 
             container(column![header, history_scroll, input_row].spacing(6))
-                .padding(6)
-                .height(Length::FillPortion(2))
-                .width(Length::Fill)
+                .padding(10)
+                .height(Length::Fill)
+                .width(PANEL_WIDTH)
                 .style(style::Container::Frame)
                 .into()
         } else {
-            let description_scroll = scrollable(
-                text_editor(&self.description_content).on_action(Message::DescriptionEdit),
-            )
-            .style(style::Scrollable::Description);
+            self.detail_panel(settings, selected_device)
+        };
 
-            container(description_scroll)
-                .padding(6)
-                .height(Length::FillPortion(2))
-                .width(Length::Fill)
-                .style(style::Container::Frame)
+        let list_area: Element<'_, Message, Theme, Renderer> = if self.panel_open {
+            row![packages_scrollable, description_panel]
+                .spacing(10)
+                .height(Length::Fill)
                 .into()
+        } else {
+            packages_scrollable.into()
         };
 
         let review_selection = {
@@ -896,13 +1207,7 @@ impl List {
                 // because other parts of the code simply use a `default` `User`.
                 None => true,
             } {
-            column![
-                control_panel,
-                notifications_area,
-                packages_scrollable,
-                description_panel,
-                action_row,
-            ]
+            column![control_panel, notifications_area, list_area, action_row,]
         } else {
             column![
                 control_panel,
@@ -1221,6 +1526,10 @@ impl List {
             })
             .map(|(i, _)| i)
             .collect();
+        // Never leave the panel (and Space) acting on a row that is not shown.
+        if self.panel_open && !self.filtered_packages.contains(&self.current_package_index) {
+            self.close_panel();
+        }
     }
 
     fn load_packages(
@@ -1368,6 +1677,12 @@ impl List {
 
     fn on_apply_filters(&mut self, packages: Vec<Vec<PackageRow>>) -> Task<Message> {
         let i_user = self.selected_user.unwrap_or_default().index;
+        // Indexes into the old package list mean nothing in the new one.
+        self.panel_open = false;
+        self.chat_mode = false;
+        self.current_package_index = 0;
+        self.selection_anchor = None;
+        self.shift_held = false;
         self.phone_packages = packages;
         self.filtered_packages = (0..self.phone_packages[i_user].len()).collect();
         // Reopen on the view the user left last time (defaults match the
@@ -1388,20 +1703,13 @@ impl List {
     fn on_toggle_all_selected(
         &mut self,
         selected: bool,
-        settings: &mut Settings,
-        selected_device: &mut Phone,
-        list_update_state: &mut UadListState,
+        settings: &Settings,
+        selected_device: &Phone,
     ) -> Task<Message> {
         let i_user = self.selected_user.unwrap_or_default().index;
         for i in self.filtered_packages.clone() {
             if self.phone_packages[i_user][i].selected != selected {
-                #[expect(unused_must_use, reason = "side-effect")]
-                self.update(
-                    settings,
-                    selected_device,
-                    list_update_state,
-                    Message::List(i, RowMessage::ToggleSelection(selected)),
-                );
+                self.set_selected(i, selected, settings, selected_device);
             }
         }
         self.all_selected = selected;
@@ -1467,6 +1775,7 @@ impl List {
         self.maybe_auto_enrich()
     }
 
+    #[allow(clippy::too_many_lines, reason = "One arm per row message")]
     fn on_list_row(
         &mut self,
         i_package: usize,
@@ -1497,37 +1806,14 @@ impl List {
 
         match *row_message {
             RowMessage::ToggleSelection(toggle) => {
-                if package.removal == Removal::Unsafe && !settings.general.expert_mode {
-                    package.selected = false;
-                    return Task::none();
-                }
-
-                if settings.device.multi_user_mode {
-                    for u in selected_device.user_list.iter().filter(|&u| !u.protected) {
-                        if let Some(pkg) = self
-                            .phone_packages
-                            .get_mut(u.index)
-                            .and_then(|pkgs| pkgs.get_mut(i_package))
-                        {
-                            pkg.selected = toggle;
-                            if toggle && !self.selected_packages.contains(&(u.index, i_package)) {
-                                self.selected_packages.push((u.index, i_package));
-                            }
-                        }
-                    }
-                    if !toggle {
-                        self.selected_packages.retain(|&x| x.1 != i_package);
-                    }
+                let targets = if self.shift_held {
+                    self.range_to(i_package)
                 } else {
-                    package.selected = toggle;
-                    if toggle {
-                        if !self.selected_packages.contains(&(i_user, i_package)) {
-                            self.selected_packages.push((i_user, i_package));
-                        }
-                    } else {
-                        self.selected_packages
-                            .retain(|&x| x.1 != i_package || x.0 != i_user);
-                    }
+                    vec![i_package]
+                };
+                self.selection_anchor = Some(i_package);
+                for i in targets {
+                    self.set_selected(i, toggle, settings, selected_device);
                 }
                 Task::none()
             }
@@ -1544,27 +1830,85 @@ impl List {
                 self.description = package.clone().description;
                 self.description_content = text_editor::Content::with_text(&package.description);
                 package.current = true;
-                if self.current_package_index != i_package {
-                    self.phone_packages[i_user][self.current_package_index].current = false;
+                if self.current_package_index != i_package
+                    && let Some(prev) =
+                        self.phone_packages[i_user].get_mut(self.current_package_index)
+                {
+                    prev.current = false;
                 }
                 self.current_package_index = i_package;
+                self.panel_open = true;
                 // `package` borrow has ended (last use above). A double-click
                 // opens/refreshes the AI chat for this package; a single click
                 // returns the panel to the description view.
                 if open_chat {
-                    let new_chat = !self.chat_mode || self.chat_pkg_index != i_package;
-                    self.chat_mode = true;
-                    self.chat_pkg_index = i_package;
-                    if new_chat {
-                        self.chat_history.clear();
-                        self.chat_input.clear();
-                        return self.open_chat();
-                    }
-                    Task::none()
+                    self.on_open_chat()
                 } else {
                     self.chat_mode = false;
                     Task::none()
                 }
+            }
+        }
+    }
+
+    /// Visible rows from the Shift+click anchor to `i_package`, inclusive.
+    /// Falls back to just `i_package` when the anchor is not visible.
+    fn range_to(&self, i_package: usize) -> Vec<usize> {
+        let anchor = self.selection_anchor.unwrap_or(i_package);
+        let pos_of = |i: usize| self.filtered_packages.iter().position(|&x| x == i);
+        match (pos_of(anchor), pos_of(i_package)) {
+            (Some(a), Some(b)) => self.filtered_packages[a.min(b)..=a.max(b)].to_vec(),
+            _ => vec![i_package],
+        }
+    }
+
+    /// Select or unselect one package (for every unprotected user in
+    /// multi-user mode). Unsafe packages stay unselected unless expert mode is on.
+    fn set_selected(
+        &mut self,
+        i_package: usize,
+        toggle: bool,
+        settings: &Settings,
+        selected_device: &Phone,
+    ) {
+        let i_user = self.selected_user.unwrap_or_default().index;
+        let Some(package) = self
+            .phone_packages
+            .get_mut(i_user)
+            .and_then(|pkgs| pkgs.get_mut(i_package))
+        else {
+            return;
+        };
+        if package.removal == Removal::Unsafe && !settings.general.expert_mode {
+            package.selected = false;
+            return;
+        }
+
+        if settings.device.multi_user_mode {
+            for u in selected_device.user_list.iter().filter(|&u| !u.protected) {
+                if let Some(pkg) = self
+                    .phone_packages
+                    .get_mut(u.index)
+                    .and_then(|pkgs| pkgs.get_mut(i_package))
+                {
+                    pkg.selected = toggle;
+                    if toggle && !self.selected_packages.contains(&(u.index, i_package)) {
+                        self.selected_packages.push((u.index, i_package));
+                    }
+                }
+            }
+            if !toggle {
+                self.selected_packages.retain(|&x| x.1 != i_package);
+            }
+        } else {
+            package.selected = toggle;
+            if toggle {
+                if !self.selected_packages.contains(&(i_user, i_package)) {
+                    self.selected_packages.push((i_user, i_package));
+                }
+            } else {
+                self.selected_packages
+                    .retain(|&x| x.1 != i_package || x.0 != i_user);
             }
         }
     }
@@ -1575,6 +1919,8 @@ impl List {
     }
 
     fn on_user_selected(&mut self, user: User) -> Task<Message> {
+        self.close_panel();
+        self.selection_anchor = None;
         self.selected_user = Some(user);
         self.fallback_notifications.clear();
         self.filtered_packages = (0..self.phone_packages[user.index].len()).collect();

@@ -195,6 +195,30 @@ fn capitalize_words(segment: &str) -> String {
         .join(" ")
 }
 
+/// Short rating label; `Unsafe` carries a warning sign so it never relies on
+/// colour alone.
+#[must_use]
+pub const fn rating_label(removal: Removal) -> &'static str {
+    match removal {
+        Removal::Recommended => "Recommended",
+        Removal::Advanced => "Advanced",
+        Removal::Expert => "Expert",
+        Removal::Unsafe => "⚠ Unsafe",
+        Removal::Unlisted | Removal::All => "Unlisted",
+    }
+}
+
+/// Text colour for a rating: green for the safe end, red for the risky end.
+#[must_use]
+pub fn rating_style(removal: Removal) -> fn(&Theme) -> iced::widget::text::Style {
+    match removal {
+        Removal::Recommended => style::Text::Ok,
+        Removal::Advanced => style::Text::Default,
+        Removal::Expert | Removal::Unsafe => style::Text::Danger,
+        Removal::Unlisted | Removal::All => style::Text::Commentary,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     PackagePressed,
@@ -238,18 +262,22 @@ impl PackageRow {
     /// App name (prominent) above the raw package id (dimmed), plus the first
     /// line of the description when there is a real one. The name is the AI /
     /// curated `friendly_name` when known, else a label derived from the id.
-    fn name_cell(&self) -> Element<'_, Message, Theme, Renderer> {
+    ///
+    /// `compact` (side panel open) drops the package id, which the panel shows
+    /// in full: ids have no break points, so in a narrow row they would run
+    /// into the rating column.
+    fn name_cell(&self, compact: bool) -> Element<'_, Message, Theme, Renderer> {
         let display_name = if self.friendly_name.is_empty() {
             prettify_pkg_id(&self.name)
         } else {
             self.friendly_name.clone()
         };
-        let name_line = row![
-            text(display_name).size(16),
-            text(&self.name).size(12).style(style::Text::Commentary),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let mut name_line = row![text(display_name).size(16)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if !compact {
+            name_line = name_line.push(text(&self.name).size(12).style(style::Text::Commentary));
+        }
 
         // The unknown-package placeholder is suppressed so those rows stay compact.
         let has_desc =
@@ -273,18 +301,52 @@ impl PackageRow {
         }
     }
 
+    /// Unsafe packages stay untouchable unless expert mode is on.
+    #[must_use]
+    pub fn is_unlocked(&self, settings: &Settings) -> bool {
+        self.removal != Removal::Unsafe
+            || self.state != PackageState::Enabled
+            || settings.general.expert_mode
+    }
+
+    /// Whether the in-place enabled <-> disabled toggle applies. Disabling needs
+    /// `pm disable-user` (Android 6+); re-enabling always works.
+    #[must_use]
+    pub fn is_toggleable(&self, settings: &Settings, phone: &Phone) -> bool {
+        self.is_unlocked(settings)
+            && match self.state {
+                PackageState::Enabled => phone.android_sdk >= 23,
+                PackageState::Disabled => true,
+                PackageState::Uninstalled | PackageState::All => false,
+            }
+    }
+
+    /// Removal rating (coloured, but always spelled out) above the source list,
+    /// so the risk of a package is visible before it is selected.
+    fn rating_cell(&self) -> Element<'_, Message, Theme, Renderer> {
+        column![
+            text(rating_label(self.removal))
+                .size(12)
+                .style(rating_style(self.removal)),
+            text(self.list.as_str())
+                .size(11)
+                .style(style::Text::Commentary),
+        ]
+        .align_x(alignment::Horizontal::Right)
+        .width(96)
+        .into()
+    }
+
     pub fn view(
         &self,
         settings: &Settings,
         phone: &Phone,
+        compact: bool,
     ) -> Element<'_, Message, Theme, Renderer> {
         //let trash_svg = format!("{}/resources/assets/trash.svg", env!("CARGO_MANIFEST_DIR"));
         //let restore_svg = format!("{}/resources/assets/rotate.svg", env!("CARGO_MANIFEST_DIR"));
 
-        // Unsafe packages stay untouchable unless expert mode is on.
-        let unlocked = self.removal != Removal::Unsafe
-            || self.state != PackageState::Enabled
-            || settings.general.expert_mode;
+        let unlocked = self.is_unlocked(settings);
 
         // Current state, doubling as a one-click enabled <-> disabled toggle.
         // Uninstalling is deliberately NOT reachable from here — that stays
@@ -299,13 +361,7 @@ impl PackageRow {
                     ("Error", style::Text::Danger)
                 }
             };
-        // Disabling needs `pm disable-user` (Android 6+); re-enabling always works.
-        let toggleable = unlocked
-            && match self.state {
-                PackageState::Enabled => phone.android_sdk >= 23,
-                PackageState::Disabled => true,
-                PackageState::Uninstalled | PackageState::All => false,
-            };
+        let toggleable = self.is_toggleable(settings, phone);
         let state_cell = {
             let btn = button(
                 text(state_text)
@@ -333,11 +389,12 @@ impl PackageRow {
                 style::CheckBox::PackageDisabled
             });
 
-        let name_cell = self.name_cell();
+        let name_cell = self.name_cell(compact);
+        let rating_cell = self.rating_cell();
 
         row![
             button(
-                row![selection_checkbox, name_cell, state_cell]
+                row![selection_checkbox, name_cell, rating_cell, state_cell]
                     .spacing(8)
                     .align_y(Alignment::Center)
             )
