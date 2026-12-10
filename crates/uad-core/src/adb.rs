@@ -178,6 +178,31 @@ impl ACommand {
         Ok(out)
     }
 
+    /// `install-multiple -r [-i <installer>] <apk>...` — installs (or replaces,
+    /// keeping data) one app from its base + split APKs.
+    ///
+    /// `installer` records which app owns updates (e.g. `com.android.vending`
+    /// so the Play Store keeps updating it).
+    pub fn install_multiple<S: AsRef<str>, P: AsRef<std::path::Path>>(
+        mut self,
+        device_serial: S,
+        apks: &[P],
+        installer: Option<&str>,
+    ) -> Result<String, String> {
+        let serial = device_serial.as_ref();
+        if !serial.is_empty() {
+            self.0.args(["-s", serial]);
+        }
+        self.0.args(["install-multiple", "-r"]);
+        if let Some(i) = installer {
+            self.0.args(["-i", i]);
+        }
+        for apk in apks {
+            self.0.arg(apk.as_ref());
+        }
+        self.run()
+    }
+
     /// General executor
     fn run(self) -> Result<String, String> {
         let mut cmd = self.0;

@@ -9,6 +9,7 @@
 
 pub mod adb;
 pub mod ai;
+pub mod backup_restore;
 pub mod config;
 pub mod save;
 pub mod sync;

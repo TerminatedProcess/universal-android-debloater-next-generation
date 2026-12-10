@@ -79,6 +79,12 @@ pub fn nav_menu<'a>(
         .style(style::Container::Tooltip)
         .gap(4);
 
+    let backup_btn = button_primary("Backup/Restore").on_press(Message::BackupPressed);
+
+    let backup_btn = tooltip(backup_btn, "(Ctrl+Shift+B)", tooltip::Position::Bottom)
+        .style(style::Container::Tooltip)
+        .gap(4);
+
     let about_btn = button_primary("About").on_press(Message::AboutPressed);
 
     let about_btn = tooltip(about_btn, "(Ctrl+Shift+I)", tooltip::Position::Bottom)
@@ -111,6 +117,7 @@ pub fn nav_menu<'a>(
             uad_version_text,
             update_btn,
             apps_btn,
+            backup_btn,
             about_btn,
             settings_btn,
         ]
@@ -125,6 +132,7 @@ pub fn nav_menu<'a>(
             uad_version_text,
             update_btn,
             apps_btn,
+            backup_btn,
             about_btn,
             settings_btn,
         ]

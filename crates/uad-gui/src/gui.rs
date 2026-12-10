@@ -3,6 +3,7 @@ use crate::theme::OS_COLOR_SCHEME;
 use crate::theme::Theme;
 use crate::theme::string_to_theme;
 use crate::views::about::{About as AboutView, Message as AboutMessage};
+use crate::views::backup::{Backup as BackupView, Message as BackupMessage};
 use crate::views::list::{
     List as AppsView, LoadingState as ListLoadingState, Message as AppsMessage,
 };
@@ -36,6 +37,7 @@ enum View {
     List,
     About,
     Settings,
+    Backup,
 }
 
 #[derive(Default, Clone)]
@@ -49,6 +51,7 @@ pub struct UadGui {
     view: View,
     apps_view: AppsView,
     about_view: AboutView,
+    backup_view: BackupView,
     settings_view: SettingsView,
     devices_list: Vec<Phone>,
     /// index of `devices_list`
@@ -64,8 +67,10 @@ pub enum Message {
     AboutPressed,
     SettingsPressed,
     AppsPress,
+    BackupPressed,
     DeviceSelected(Phone),
     AboutAction(AboutMessage),
+    BackupAction(BackupMessage),
     AppsAction(AppsMessage),
     SettingsAction(SettingsMessage),
     RefreshButtonPressed,
@@ -146,6 +151,7 @@ impl UadGui {
                 "r" if can_control_device => Some(Message::RebootButtonPressed),
                 "5" if can_control_device => Some(Message::RefreshButtonPressed),
                 "a" => Some(Message::AppsPress),
+                "b" => Some(Message::BackupPressed),
                 "i" => Some(Message::AboutPressed),
                 "s" => Some(Message::SettingsPressed),
                 _ => None,
@@ -199,6 +205,20 @@ impl UadGui {
             Message::SettingsPressed => {
                 self.view = View::Settings;
                 Task::none()
+            }
+            Message::BackupPressed => {
+                self.view = View::Backup;
+                self.update(Message::BackupAction(BackupMessage::Load))
+            }
+            Message::BackupAction(msg) => {
+                let serial = self
+                    .selected_device
+                    .as_ref()
+                    .map(|d| d.adb_id.clone())
+                    .unwrap_or_default();
+                self.backup_view
+                    .update(msg, &self.settings_view.general.backup_folder, &serial)
+                    .map(Message::BackupAction)
             }
             Message::RefreshButtonPressed => {
                 self.apps_view = AppsView::default();
@@ -425,6 +445,13 @@ impl UadGui {
                 .settings_view
                 .view(&selected_device, &self.apps_view)
                 .map(Message::SettingsAction),
+            View::Backup => self
+                .backup_view
+                .view(
+                    &self.settings_view.general.backup_folder,
+                    self.selected_device.is_some(),
+                )
+                .map(Message::BackupAction),
         };
 
         column![navigation_container, main_container]
