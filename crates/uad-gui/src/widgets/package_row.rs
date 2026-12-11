@@ -4,6 +4,7 @@ use crate::views::settings::Settings;
 use crate::widgets::text;
 use log::warn;
 use std::fmt::Write as _;
+use uad_core::category::{self, Category};
 use uad_core::sync::{CorePackage, Phone};
 use uad_core::uad_lists::{PackageState, Removal, UadList};
 
@@ -11,6 +12,10 @@ use iced::widget::{Space, button, checkbox, column, row, tooltip};
 use iced::{Alignment, Element, Length, Renderer, Task, alignment};
 
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent per-row flags, not a state machine"
+)]
 pub struct PackageRow {
     pub name: String,
     /// Human-readable app name (from AI enrichment or curated data). Empty when
@@ -25,6 +30,11 @@ pub struct PackageRow {
     /// `false` for third-party (user-installed) apps like Netflix; `true` for
     /// system packages. Set during load from `pm list packages -3`.
     pub is_system: bool,
+    /// What the package is for. Starts as the offline rule-based guess and is
+    /// replaced by the AI's answer once known.
+    pub category: Category,
+    /// `true` once `category` came from the AI (so it isn't asked again).
+    pub ai_category: bool,
 }
 
 /// Id segments that describe plumbing rather than an app identity — skipped when
@@ -266,6 +276,8 @@ impl PackageRow {
             selected,
             current,
             is_system: true,
+            category: category::guess(name, list),
+            ai_category: false,
         }
     }
 
@@ -316,6 +328,15 @@ impl PackageRow {
             .into()
         } else {
             column![name_line].width(Length::FillPortion(8)).into()
+        }
+    }
+
+    /// Take the AI's category when it named a known one; otherwise keep the
+    /// offline guess.
+    pub fn apply_ai_category(&mut self, answer: &str) {
+        if let Some(c) = Category::from_ai(answer) {
+            self.category = c;
+            self.ai_category = true;
         }
     }
 
@@ -451,6 +472,8 @@ impl From<CorePackage> for PackageRow {
             selected: false, // Default to not selected
             current: false,  // Default to not current
             is_system: true,
+            category: category::guess(&core.name, core.list),
+            ai_category: false,
         }
     }
 }
@@ -467,6 +490,8 @@ impl From<&CorePackage> for PackageRow {
             selected: false,
             current: false,
             is_system: true,
+            category: category::guess(&core.name, core.list),
+            ai_category: false,
         }
     }
 }

@@ -6,6 +6,7 @@ use log::{error, info, warn};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use uad_core::category::Category;
 use uad_core::config::{Config, DeviceSettings, FilterSettings};
 use uad_core::sync::{
     AdbError, Phone, User, apply_pkg_state_commands, request_builder, supports_disabling,
@@ -117,6 +118,14 @@ pub struct List {
     shift_held: bool,
     /// Last row whose checkbox was clicked; the start of a Shift+click range.
     selection_anchor: Option<usize>,
+    /// Show the list grouped by purpose, with a header per group.
+    group_by_purpose: bool,
+    /// Groups folded away. Their rows are left out of `filtered_packages`, so
+    /// arrow keys, Shift+click and select-all only touch what is on screen.
+    collapsed_groups: HashSet<Category>,
+    /// `(group, matching rows)` for every non-empty group in display order,
+    /// counted before collapsing so a folded header still shows its size.
+    group_counts: Vec<(Category, usize)>,
 }
 
 /// Width of the side detail panel: roughly a 65–75 character measure.
@@ -191,6 +200,10 @@ pub enum Message {
     OpenChat,
     /// Close the detail panel.
     ClosePanel,
+    /// Turn grouping by purpose on or off.
+    ToggleGroupByPurpose(bool),
+    /// Fold or unfold one purpose group.
+    ToggleGroup(Category),
     /// Review dialog: remove by disabling (`true`) or uninstalling (`false`).
     /// Same per-device setting as Settings → "Clear and disable packages".
     ModalDisableMode(bool),
@@ -296,6 +309,17 @@ impl List {
             Message::OpenChat => self.on_open_chat(),
             Message::ClosePanel => {
                 self.close_panel();
+                Task::none()
+            }
+            Message::ToggleGroupByPurpose(on) => {
+                self.group_by_purpose = on;
+                self.apply_filter_change()
+            }
+            Message::ToggleGroup(cat) => {
+                if !self.collapsed_groups.remove(&cat) {
+                    self.collapsed_groups.insert(cat);
+                }
+                Self::filter_package_lists(self);
                 Task::none()
             }
             Message::ModalDisableMode(on) => {
@@ -609,8 +633,11 @@ impl List {
             .iter()
             .filter_map(|&i| {
                 let p = self.phone_packages.get(i_user)?.get(i)?;
-                (p.friendly_name.is_empty() && !self.ai_attempted.contains(&p.name))
-                    .then(|| (i, p.name.clone()))
+                // Entries cached before categories existed have a name but
+                // no AI category yet.
+                ((p.friendly_name.is_empty() || !p.ai_category)
+                    && !self.ai_attempted.contains(&p.name))
+                .then(|| (i, p.name.clone()))
             })
             .take(limit)
             .collect()
@@ -677,6 +704,7 @@ impl List {
         let mut cache = uad_core::ai::load_cache();
         for (idx, name, info) in results {
             if let Some(row) = self.phone_packages[i_user].get_mut(idx) {
+                row.apply_ai_category(&info.category);
                 if !info.friendly_name.is_empty() {
                     row.friendly_name.clone_from(&info.friendly_name);
                 }
@@ -843,6 +871,17 @@ impl List {
         .spacing(4)
         .align_y(Alignment::Center);
 
+        let group_toggle = row![
+            checkbox(self.group_by_purpose)
+                .on_toggle(Message::ToggleGroupByPurpose)
+                .size(20)
+                .style(style::CheckBox::SettingsEnabled)
+                .spacing(4),
+            text("Group by purpose").size(14),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
         // Drops every filter at once, showing the device's full package list.
         // Greyed out when nothing is filtered, so it doubles as an indicator of
         // whether what you see is the whole picture.
@@ -864,6 +903,7 @@ impl List {
             package_state_picklist,
             list_picklist,
             user_apps_toggle,
+            group_toggle,
             clear_filters_button,
         ];
         // Background AI naming has no button of its own any more, so surface it
@@ -950,6 +990,8 @@ impl List {
             text(pkg.list.as_str()).size(14),
             text("·").style(style::Text::Commentary),
             text(state_label).size(14),
+            text("·").style(style::Text::Commentary),
+            text(pkg.category.label()).size(14),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
@@ -1030,16 +1072,38 @@ impl List {
         settings: &Settings,
         selected_device: &Phone,
     ) -> Element<'_, Message, Theme, Renderer> {
-        let packages = self
-            .filtered_packages
-            .iter()
-            .fold(column![].spacing(6), |col, &i| {
-                col.push(
-                    self.phone_packages[self.selected_user.unwrap_or_default().index][i]
-                        .view(settings, selected_device, self.panel_open)
-                        .map(move |msg| Message::List(i, msg)),
-                )
-            });
+        let rows = &self.phone_packages[self.selected_user.unwrap_or_default().index];
+        let row_view = |i: usize| {
+            rows[i]
+                .view(settings, selected_device, self.panel_open)
+                .map(move |msg| Message::List(i, msg))
+        };
+        let packages = if self.group_by_purpose {
+            // One header per group, then its rows. `filtered_packages` is
+            // already sorted by group with folded groups left out.
+            let mut visible = self.filtered_packages.iter().copied().peekable();
+            self.group_counts
+                .iter()
+                .fold(column![].spacing(6), |mut col, &(cat, count)| {
+                    let folded = self.collapsed_groups.contains(&cat);
+                    let arrow = if folded { "▸" } else { "▾" };
+                    col = col.push(
+                        button(text(format!("{arrow} {}  ({count})", cat.label())).size(16))
+                            .width(Length::Fill)
+                            .padding([6, 10])
+                            .style(style::Button::Primary)
+                            .on_press(Message::ToggleGroup(cat)),
+                    );
+                    while let Some(i) = visible.next_if(|&i| rows[i].category == cat) {
+                        col = col.push(row_view(i));
+                    }
+                    col
+                })
+        } else {
+            self.filtered_packages
+                .iter()
+                .fold(column![].spacing(6), |col, &i| col.push(row_view(i)))
+        };
 
         let packages_scrollable = scrollable(packages)
             .id(PACKAGES_SCROLL_ID)
@@ -1532,6 +1596,27 @@ impl List {
             .into()
     }
 
+    /// Order the visible rows by purpose group, count each group, and drop the
+    /// rows of folded groups.
+    fn group_filtered_packages(&mut self) {
+        let i_user = self.selected_user.unwrap_or_default().index;
+        let Some(rows) = self.phone_packages.get(i_user) else {
+            return;
+        };
+        // Stable: rows keep their list order inside a group.
+        self.filtered_packages.sort_by_key(|&i| rows[i].category);
+        self.group_counts.clear();
+        for &i in &self.filtered_packages {
+            match self.group_counts.last_mut() {
+                Some((c, n)) if *c == rows[i].category => *n += 1,
+                _ => self.group_counts.push((rows[i].category, 1)),
+            }
+        }
+        let collapsed = &self.collapsed_groups;
+        self.filtered_packages
+            .retain(|&i| !collapsed.contains(&rows[i].category));
+    }
+
     fn filter_package_lists(&mut self) {
         let list_filter: UadList = self.selected_list.expect("UAD-list type must be selected");
         let package_filter: PackageState = self
@@ -1559,10 +1644,15 @@ impl List {
                         || removal_filter == Removal::All
                         || p.removal == removal_filter)
                     && (self.input_value.is_empty()
-                        || matches_search(&p.name, &self.input_value, Some(&p.description)))
+                        || matches_search(&p.name, &self.input_value, Some(&p.description))
+                        || matches_search(p.category.label(), &self.input_value, None)
+                        || matches_search(&p.friendly_name, &self.input_value, None))
             })
             .map(|(i, _)| i)
             .collect();
+        if self.group_by_purpose {
+            self.group_filtered_packages();
+        }
         // Never leave the panel (and Space) acting on a row that is not shown.
         if self.panel_open && !self.filtered_packages.contains(&self.current_package_index) {
             self.close_panel();
@@ -1584,6 +1674,7 @@ impl List {
             for row in &mut rows {
                 row.is_system = !third_party.contains(&row.name);
                 if let Some(info) = ai_cache.get(&row.name) {
+                    row.apply_ai_category(&info.category);
                     if !info.friendly_name.is_empty() {
                         row.friendly_name = info.friendly_name.clone();
                     }
@@ -1729,6 +1820,7 @@ impl List {
         self.selected_package_state = Some(filters.state);
         self.selected_list = Some(filters.list);
         self.user_apps_only = filters.user_apps_only;
+        self.group_by_purpose = filters.group_by_purpose;
         self.selected_user = Some(User::default());
         self.fallback_notifications.clear();
         Self::filter_package_lists(self);
@@ -1808,6 +1900,7 @@ impl List {
             state: self.selected_package_state.unwrap_or_default(),
             removal: self.selected_removal.unwrap_or_default(),
             user_apps_only: self.user_apps_only,
+            group_by_purpose: self.group_by_purpose,
         });
         self.maybe_auto_enrich()
     }

@@ -41,6 +41,8 @@ pub struct FilterSettings {
     pub state: PackageState,
     pub removal: Removal,
     pub user_apps_only: bool,
+    /// Show the package list grouped by purpose (Medical, Finance, …).
+    pub group_by_purpose: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -338,6 +340,7 @@ multi_user_mode = false
                 state: PackageState::All,
                 removal: Removal::Advanced,
                 user_apps_only: true,
+                group_by_purpose: true,
             },
             devices: vec![DeviceSettings::default()],
             ..Config::default()
