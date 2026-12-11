@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use uad_core::sync::{CorePackage, Phone};
 use uad_core::uad_lists::{PackageState, Removal, UadList};
 
-use iced::widget::{Space, button, checkbox, column, row};
+use iced::widget::{Space, button, checkbox, column, row, tooltip};
 use iced::{Alignment, Element, Length, Renderer, Task, alignment};
 
 #[derive(Clone, Debug)]
@@ -208,6 +208,24 @@ pub const fn rating_label(removal: Removal) -> &'static str {
     }
 }
 
+/// What a rating means. It rates how safe removal is, not whether you
+/// should remove it — "Recommended" is easily misread as "most people remove this".
+#[must_use]
+pub const fn rating_hint(removal: Removal) -> &'static str {
+    match removal {
+        Removal::Recommended => {
+            "Safe to remove if you don't use it: nothing else breaks, easy to undo.\n\
+             Not a suggestion that you should remove it."
+        }
+        Removal::Advanced => "Removing may break related features. Check what it does first.",
+        Removal::Expert => "Removing can break important features. Only if you know what it does.",
+        Removal::Unsafe => {
+            "Removing can stop the phone from booting. Locked unless expert mode is on."
+        }
+        Removal::Unlisted | Removal::All => "Not in the UAD list: no safety information.",
+    }
+}
+
 /// Text colour for a rating: green for the safe end, red for the risky end.
 #[must_use]
 pub fn rating_style(removal: Removal) -> fn(&Theme) -> iced::widget::text::Style {
@@ -324,7 +342,7 @@ impl PackageRow {
     /// Removal rating (coloured, but always spelled out) above the source list,
     /// so the risk of a package is visible before it is selected.
     fn rating_cell(&self) -> Element<'_, Message, Theme, Renderer> {
-        column![
+        let cell = column![
             text(rating_label(self.removal))
                 .size(12)
                 .style(rating_style(self.removal)),
@@ -333,7 +351,14 @@ impl PackageRow {
                 .style(style::Text::Commentary),
         ]
         .align_x(alignment::Horizontal::Right)
-        .width(96)
+        .width(96);
+        tooltip(
+            cell,
+            text(rating_hint(self.removal)).size(14),
+            tooltip::Position::Left,
+        )
+        .style(style::Container::Tooltip)
+        .gap(6)
         .into()
     }
 

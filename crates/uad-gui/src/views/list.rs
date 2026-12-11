@@ -21,7 +21,7 @@ use uad_core::utils::{
 use crate::views::settings::Settings;
 use crate::widgets::modal::Modal;
 use crate::widgets::package_row::{
-    Message as RowMessage, PackageRow, prettify_pkg_id, rating_label, rating_style,
+    Message as RowMessage, PackageRow, prettify_pkg_id, rating_hint, rating_label, rating_style,
 };
 use crate::widgets::text;
 use iced::widget::scrollable::{Direction, Scrollbar};
@@ -937,9 +937,15 @@ impl List {
         .align_y(Alignment::Start);
 
         let facts = row![
-            text(rating_label(pkg.removal))
-                .size(14)
-                .style(rating_style(pkg.removal)),
+            tooltip(
+                text(rating_label(pkg.removal))
+                    .size(14)
+                    .style(rating_style(pkg.removal)),
+                text(rating_hint(pkg.removal)).size(14),
+                tooltip::Position::Bottom,
+            )
+            .style(style::Container::Tooltip)
+            .gap(6),
             text("·").style(style::Text::Commentary),
             text(pkg.list.as_str()).size(14),
             text("·").style(style::Text::Commentary),
